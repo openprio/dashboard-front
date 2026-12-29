@@ -22,7 +22,7 @@ function readPersisted(key, fallback) {
 }
 
 let currentEnvironment = readPersisted("mqtt_environment", "prod");
-let currentFeedType = readPersisted("mqtt_feed_type", FEED_POSITION);
+let currentFeedType = readPersisted("mqtt_feed_type", FEED_POSITION_PLUS);
 
 export const environment = writable(currentEnvironment);
 export const feedType = writable(currentFeedType);

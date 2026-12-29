@@ -27,9 +27,11 @@
   import { ChevronDownOutline, SearchOutline } from "flowbite-svelte-icons";
   import { initFlowbite } from "flowbite";
   import { extract_timestamp_millis } from "../util/time_util";
+  import { haversineDistanceMeters } from "../util/geo";
   import { DATA_OWNER_CODES, DEFAULT_DATA_OWNER_CODE } from "../constants.js";
   import {
     CircleLayer,
+    LineLayer,
     MapLibre,
     GeoJSON,
     RasterTileSource,
@@ -73,6 +75,18 @@
     request_id: number;
     sequence_number: number;
   };
+
+  type CompareRow = {
+    time: string;
+    raw: RawDataRecord | null;
+    plus: RawDataRecord | null;
+    distance: number | null;
+  };
+
+  const FEED_POSITION = "position";
+  const FEED_POSITION_PLUS = "position-plus";
+  const COMPARE_RAW_COLOR = "#dc2626";
+  const COMPARE_PLUS_COLOR = "#2563eb";
 
   const colHelp = createColumnHelper<RawDataRecord>();
 
@@ -220,6 +234,15 @@
     features: [],
   });
 
+  let feed = $state(FEED_POSITION_PLUS);
+  let compareMode = $state(false);
+  let compareRows: CompareRow[] = $state([]);
+  let compareUnmatched = $state({ raw: 0, plus: 0 });
+  let compareTracksGeoJSON: FeatureCollection = $state({
+    type: "FeatureCollection",
+    features: [],
+  });
+
   let map: maplibregl.Map = $state(null);
   let bbox: BoundingBox = $state(null);
   let activeRow: number = $state(-1);
@@ -260,56 +283,209 @@
     return "#ef4444";
   }
 
-  async function loadData(dataownerCode, vehicleNumber, startTime, endTime) {
+  async function fetchRawData(
+    dataownerCode,
+    vehicleNumber,
+    startTime,
+    endTime,
+    feed,
+  ) {
     let token = await getIdToken();
-    try {
-      let response = await fetch(
-        `https://dashboard-api.openprio.nl/raw_data?data_owner_code=${dataownerCode}&vehicle_number=${vehicleNumber}&start_time=${startTime}&end_time=${endTime}`,
-        {
-          headers: {
-            Authorization: "Bearer " + token,
-          },
+    let response = await fetch(
+      `https://dashboard-api.openprio.nl/raw_data?data_owner_code=${dataownerCode}&vehicle_number=${vehicleNumber}&start_time=${startTime}&end_time=${endTime}&feed=${feed}`,
+      {
+        headers: {
+          Authorization: "Bearer " + token,
         },
+      },
+    );
+
+    if (!response.ok) {
+      throw new Error("Network response was not ok");
+    }
+    return await response.json();
+  }
+
+  function applyResult(result) {
+    rows = result.map((row: RawDataRecord) => {
+      row.combined_request_status = {
+        type_of_msg: row.type_of_msg,
+        status: row.status,
+        door_status: row.door_opening_status,
+      };
+      return row;
+    });
+    let features = result.map((rawDataRecord: RawDataRecord) => {
+      let historyPoint: Feature<Point> = {
+        type: "Feature",
+        geometry: {
+          type: "Point",
+          coordinates: [rawDataRecord.longitude, rawDataRecord.latitude],
+        },
+        properties: {
+          type_of_message: rawDataRecord.type_of_msg,
+          "border-color": "#000000",
+          color: getFeedbackColor(rawDataRecord),
+          tlc_id: 1,
+          is_active: false,
+        },
+      };
+      return historyPoint;
+    });
+
+    locationHistoryGeoJSON = {
+      type: "FeatureCollection",
+      features: features,
+    };
+    let bounds = calculateBoundingBox(rows);
+
+    map.fitBounds(bounds);
+    bbox = bounds;
+  }
+
+  async function loadData(dataownerCode, vehicleNumber, startTime, endTime, feed) {
+    try {
+      const result = await fetchRawData(
+        dataownerCode,
+        vehicleNumber,
+        startTime,
+        endTime,
+        feed,
       );
+      applyResult(result);
+    } catch (error) {
+      console.error("Failed to fetch data:", error);
+    }
+  }
 
-      if (!response.ok) {
-        throw new Error("Network response was not ok");
+  function positionRows(records: RawDataRecord[]) {
+    return records.filter((record) => record.type_of_msg == null);
+  }
+
+  function hasValidCoordinates(record: RawDataRecord) {
+    // ignore 0.0,0.0 coordinates (messages without GPS)
+    return record.latitude >= 0.1;
+  }
+
+  /**
+   * Pairs position rows (type_of_msg == null) of both feeds by exact `time`
+   * timestamp. Duplicate timestamps are paired in order of appearance;
+   * rows without a counterpart in the other feed are kept as unmatched.
+   */
+  function buildComparison(
+    rawRecords: RawDataRecord[],
+    plusRecords: RawDataRecord[],
+  ) {
+    const rawByTime = new Map<string, RawDataRecord[]>();
+    const plusByTime = new Map<string, RawDataRecord[]>();
+    for (const record of positionRows(rawRecords)) {
+      const list = rawByTime.get(record.time) ?? [];
+      list.push(record);
+      rawByTime.set(record.time, list);
+    }
+    for (const record of positionRows(plusRecords)) {
+      const list = plusByTime.get(record.time) ?? [];
+      list.push(record);
+      plusByTime.set(record.time, list);
+    }
+
+    const times = [...new Set([...rawByTime.keys(), ...plusByTime.keys()])].sort();
+    const comparison: CompareRow[] = [];
+    let unmatchedRaw = 0;
+    let unmatchedPlus = 0;
+    for (const time of times) {
+      const rawList = rawByTime.get(time) ?? [];
+      const plusList = plusByTime.get(time) ?? [];
+      const paired = Math.min(rawList.length, plusList.length);
+      for (let index = 0; index < paired; index++) {
+        const raw = rawList[index];
+        const plus = plusList[index];
+        comparison.push({
+          time,
+          raw,
+          plus,
+          distance:
+            hasValidCoordinates(raw) && hasValidCoordinates(plus)
+              ? haversineDistanceMeters(
+                  raw.latitude,
+                  raw.longitude,
+                  plus.latitude,
+                  plus.longitude,
+                )
+              : null,
+        });
       }
-      let result = await response.json();
-      rows = result.map((row: RawDataRecord) => {
-        row.combined_request_status = {
-          type_of_msg: row.type_of_msg,
-          status: row.status,
-          door_status: row.door_opening_status,
-        };
-        return row;
-      });
-      let features = result.map((rawDataRecord: RawDataRecord) => {
-        let historyPoint: Feature<Point> = {
-          type: "Feature",
-          geometry: {
-            type: "Point",
-            coordinates: [rawDataRecord.longitude, rawDataRecord.latitude],
-          },
-          properties: {
-            type_of_message: rawDataRecord.type_of_msg,
-            "border-color": "#000000",
-            color: getFeedbackColor(rawDataRecord),
-            tlc_id: 1,
-            is_active: false,
-          },
-        };
-        return historyPoint;
-      });
+      for (let index = paired; index < rawList.length; index++) {
+        comparison.push({ time, raw: rawList[index], plus: null, distance: null });
+        unmatchedRaw++;
+      }
+      for (let index = paired; index < plusList.length; index++) {
+        comparison.push({ time, raw: null, plus: plusList[index], distance: null });
+        unmatchedPlus++;
+      }
+    }
+    return { comparison, unmatchedRaw, unmatchedPlus };
+  }
 
-      locationHistoryGeoJSON = {
+  function trackFeature(records: RawDataRecord[], color: string) {
+    const coordinates = positionRows(records)
+      .filter(hasValidCoordinates)
+      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
+      .map((record) => [record.longitude, record.latitude]);
+    if (coordinates.length < 2) {
+      return null;
+    }
+    return {
+      type: "Feature",
+      geometry: { type: "LineString", coordinates },
+      properties: { color },
+    };
+  }
+
+  async function loadCompareData(
+    dataownerCode,
+    vehicleNumber,
+    startTime,
+    endTime,
+    feed,
+  ) {
+    try {
+      const [rawResult, plusResult] = await Promise.all([
+        fetchRawData(
+          dataownerCode,
+          vehicleNumber,
+          startTime,
+          endTime,
+          FEED_POSITION,
+        ),
+        fetchRawData(
+          dataownerCode,
+          vehicleNumber,
+          startTime,
+          endTime,
+          FEED_POSITION_PLUS,
+        ),
+      ]);
+      applyResult(feed === FEED_POSITION ? rawResult : plusResult);
+      const { comparison, unmatchedRaw, unmatchedPlus } = buildComparison(
+        rawResult,
+        plusResult,
+      );
+      compareRows = comparison;
+      compareUnmatched = { raw: unmatchedRaw, plus: unmatchedPlus };
+      const features = [];
+      const rawTrack = trackFeature(rawResult, COMPARE_RAW_COLOR);
+      if (rawTrack != null) {
+        features.push(rawTrack);
+      }
+      const plusTrack = trackFeature(plusResult, COMPARE_PLUS_COLOR);
+      if (plusTrack != null) {
+        features.push(plusTrack);
+      }
+      compareTracksGeoJSON = {
         type: "FeatureCollection",
         features: features,
       };
-      let bounds = calculateBoundingBox(rows);
-
-      map.fitBounds(bounds);
-      bbox = bounds;
     } catch (error) {
       console.error("Failed to fetch data:", error);
     }
@@ -407,6 +583,9 @@
       return;
     }
 
+    const currentFeed = feed;
+    const comparing = compareMode;
+
     let splittedTime = selectedTime.split(":");
     let hours = parseInt(splittedTime[0]);
     let minutes = parseInt(splittedTime[1]);
@@ -423,7 +602,23 @@
     let startDate = new Date(combinedDate.getTime() - 60 * 1000).toISOString();
     let endDate = new Date(combinedDate.getTime() + 60 * 1000).toISOString();
 
-    loadData(dataownerCode, vehicleNumber, startDate, endDate);
+    if (comparing) {
+      loadCompareData(
+        dataownerCode,
+        vehicleNumber,
+        startDate,
+        endDate,
+        currentFeed,
+      );
+    } else {
+      compareRows = [];
+      compareUnmatched = { raw: 0, plus: 0 };
+      compareTracksGeoJSON = {
+        type: "FeatureCollection",
+        features: [],
+      };
+      loadData(dataownerCode, vehicleNumber, startDate, endDate, currentFeed);
+    }
     updateQueryParams(dataownerCode, vehicleNumber, combinedDate);
   });
 
@@ -602,6 +797,32 @@
         </Dropdown>
         <Input placeholder="Grootwagennummer" bind:value={vehicleNumber} />
       </ButtonGroup>
+
+      <ButtonGroup class="w-fit">
+        <Button
+          color="none"
+          class="flex-shrink-0 border border-gray-300 bg-gray-100 text-gray-900 hover:bg-gray-200 focus:ring-gray-300 dark:border-gray-700 dark:bg-gray-600 dark:text-white dark:hover:bg-gray-700 dark:focus:ring-gray-800"
+        >
+          {feed === FEED_POSITION ? "Position" : "Position-plus"}<ChevronDownOutline
+            class="h-6 w-6"
+          />
+        </Button>
+        <Dropdown>
+          <DropdownItem onclick={() => (feed = FEED_POSITION)}
+            >Position</DropdownItem
+          >
+          <DropdownItem onclick={() => (feed = FEED_POSITION_PLUS)}
+            >Position-plus</DropdownItem
+          >
+        </Dropdown>
+      </ButtonGroup>
+
+      <Button
+        color={compareMode ? "blue" : "light"}
+        onclick={() => (compareMode = !compareMode)}
+      >
+        {compareMode ? "Stop vergelijken" : "Compare feeds"}
+      </Button>
 
       <div class="w-80">
         <Datepicker placeholder="Selecteer datum" bind:value={selectedDate} />
@@ -865,12 +1086,105 @@
           {/each}
         </tbody>
       </table>
+      {#if compareMode}
+        <div class="m-4">
+          <h2 class="text-lg font-bold">Feed-vergelijking</h2>
+          <p class="pb-2 text-sm text-gray-600">
+            Positierijen (type_of_msg null) gepaard op exacte timestamp:
+            {compareRows.filter((row) => row.raw != null && row.plus != null)
+              .length} paren, {compareUnmatched.raw} alleen in Position,
+            {compareUnmatched.plus} alleen in Position-plus.
+          </p>
+          <table class="table-auto">
+            <thead class="thead-light">
+              <tr class="sticky top-0 z-10 bg-gray-100 text-left">
+                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
+                  >time</th
+                >
+                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
+                  >raw lat</th
+                >
+                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
+                  >raw lon</th
+                >
+                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
+                  >plus lat</th
+                >
+                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
+                  >plus lon</th
+                >
+                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
+                  >afstand [m]</th
+                >
+              </tr>
+            </thead>
+            <tbody>
+              {#each compareRows as row}
+                <tr
+                  class={row.raw == null || row.plus == null
+                    ? "bg-gray-100 text-gray-500"
+                    : ""}
+                >
+                  <td class="pr-8 text-sm"
+                    >{extract_timestamp_millis(row.time)}</td
+                  >
+                  <td class="pr-8 text-sm"
+                    >{row.raw != null
+                      ? row.raw.latitude.toFixed(6)
+                      : "—"}</td
+                  >
+                  <td class="pr-8 text-sm"
+                    >{row.raw != null
+                      ? row.raw.longitude.toFixed(6)
+                      : "—"}</td
+                  >
+                  <td class="pr-8 text-sm"
+                    >{row.plus != null
+                      ? row.plus.latitude.toFixed(6)
+                      : "—"}</td
+                  >
+                  <td class="pr-8 text-sm"
+                    >{row.plus != null
+                      ? row.plus.longitude.toFixed(6)
+                      : "—"}</td
+                  >
+                  <td class="pr-8 text-sm"
+                    >{row.distance != null
+                      ? row.distance.toFixed(1)
+                      : "n/a"}</td
+                  >
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
       {#if showMap}
         <div class="fixed bottom-0 end-0 z-40 me-2 h-[50vh] w-1/2">
           <CloseButton
             class="absolute end-0 z-50 m-4 bg-gray-50"
             on:click={() => (showMap = false)}
           />
+          {#if compareMode}
+            <div
+              class="absolute bottom-2 start-2 z-50 rounded bg-white/85 p-2 text-xs shadow"
+            >
+              <div class="flex items-center gap-2">
+                <span
+                  class="inline-block h-1 w-6 rounded"
+                  style={`background-color: ${COMPARE_RAW_COLOR}`}
+                ></span>
+                <span>Position (raw)</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span
+                  class="inline-block h-1 w-6 rounded"
+                  style={`background-color: ${COMPARE_PLUS_COLOR}`}
+                ></span>
+                <span>Position-plus</span>
+              </div>
+            </div>
+          {/if}
           <MapLibre
             bind:map
             center={[4.3489627, 52.0248904]}
@@ -927,6 +1241,19 @@
                 }}
               />
             </GeoJSON>
+
+            {#if compareMode}
+              <GeoJSON id="compare-tracks" data={compareTracksGeoJSON}>
+                <LineLayer
+                  layout={{ "line-cap": "round", "line-join": "round" }}
+                  paint={{
+                    "line-color": ["get", "color"],
+                    "line-width": 3,
+                    "line-opacity": 0.8,
+                  }}
+                />
+              </GeoJSON>
+            {/if}
           </MapLibre>
         </div>
       {/if}

@@ -81,9 +81,10 @@ export async function getReportPreferences() {
 
 // Vehicle credentials
 
-export async function getVehicleRoute(dataOwnerCode, vehicleNumber) {
+export async function getVehicleRoute(dataOwnerCode, vehicleNumber, feed) {
+  const feedParam = feed != null ? `&feed=${encodeURIComponent(feed)}` : "";
   const response = await fetchWithAuth(
-    `/vehicle_route?data_owner_code=${encodeURIComponent(dataOwnerCode)}&vehicle_number=${encodeURIComponent(vehicleNumber)}`,
+    `/vehicle_route?data_owner_code=${encodeURIComponent(dataOwnerCode)}&vehicle_number=${encodeURIComponent(vehicleNumber)}${feedParam}`,
   );
   if (!response.ok) {
     const body = await response.text();

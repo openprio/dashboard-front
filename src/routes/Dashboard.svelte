@@ -32,6 +32,7 @@
   import { nearestPointOnLine } from "@turf/nearest-point-on-line";
   import { lineSliceAlong } from "@turf/line-slice-along";
   import { length } from "@turf/length";
+  import { haversineDistanceMeters } from "../util/geo.js";
 
   const STALE_VEHICLE_MS = 60_000;
   const FLUSH_INTERVAL_MS = 100;
@@ -541,6 +542,28 @@
 
   let secondaryBadge = $derived($feedType === "position" ? "P+" : "P");
 
+  function hasValidPosition(message) {
+    return (
+      message?.position != null &&
+      !(message.position.longitude === 0 && message.position.latitude === 0)
+    );
+  }
+
+  // Live distance between the primary feed position and the secondary
+  // (other feed) position of the selected vehicle. Both feeds carry the same
+  // timestamps, so this compares the raw and corrected position of the same
+  // message. Null when either side is missing.
+  let feedDistanceMeters = $derived(
+    hasValidPosition(selectedVehicle) && hasValidPosition(secondaryMarker)
+      ? haversineDistanceMeters(
+          selectedVehicle.position.latitude,
+          selectedVehicle.position.longitude,
+          secondaryMarker.position.latitude,
+          secondaryMarker.position.longitude,
+        )
+      : null,
+  );
+
   let vehicleRoute = $state(null);
 
   let selectedVehicleIdentity = $derived(
@@ -615,6 +638,7 @@
 
   $effect(() => {
     const identity = selectedVehicleIdentity;
+    const feed = $feedType;
     if (identity == null) {
       vehicleRoute = null;
       return;
@@ -625,7 +649,7 @@
     let cancelled = false;
     const load = async () => {
       try {
-        const result = await getVehicleRoute(dataOwnerCode, vehicleNumber);
+        const result = await getVehicleRoute(dataOwnerCode, vehicleNumber, feed);
         if (!cancelled) {
           vehicleRoute = result;
         }
@@ -1417,6 +1441,12 @@
                 class="absolute select-none text-[10px] font-bold text-white [text-shadow:0_0_3px_rgba(17,24,39,0.7)]"
                 >{secondaryBadge}</span
               >
+              {#if feedDistanceMeters != null}
+                <span
+                  class="absolute top-full mt-1 whitespace-nowrap rounded bg-white/85 px-1 text-[10px] font-medium text-gray-800 shadow"
+                  >{feedDistanceMeters.toFixed(0)} m</span
+                >
+              {/if}
             </div>
           </Marker>
         {/if}
@@ -1534,6 +1564,18 @@
                 <div class="flex justify-between gap-2">
                   <h3>Odometer</h3>
                   <span>{selectedVehicle.position.odometer}m</span>
+                </div>
+                <div class="flex justify-between gap-2">
+                  <h3>
+                    Afstand tot {secondaryBadge === "P+"
+                      ? "Position-plus"
+                      : "Position"}
+                  </h3>
+                  <span
+                    >{feedDistanceMeters != null
+                      ? `${feedDistanceMeters.toFixed(1)}m`
+                      : "n/a"}</span
+                  >
                 </div>
               </div>
             </div>
