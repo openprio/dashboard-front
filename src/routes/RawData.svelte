@@ -27,7 +27,6 @@
   import { ChevronDownOutline, SearchOutline } from "flowbite-svelte-icons";
   import { initFlowbite } from "flowbite";
   import { extract_timestamp_millis } from "../util/time_util";
-  import { haversineDistanceMeters } from "../util/geo";
   import { DATA_OWNER_CODES, DEFAULT_DATA_OWNER_CODE } from "../constants.js";
   import {
     CircleLayer,
@@ -81,13 +80,6 @@
     // (see annotateOtherFeedPositions); unset when there is no match.
     other_feed_latitude?: number;
     other_feed_longitude?: number;
-  };
-
-  type CompareRow = {
-    time: string;
-    raw: RawDataRecord | null;
-    plus: RawDataRecord | null;
-    distance: number | null;
   };
 
   const FEED_POSITION = "position";
@@ -287,8 +279,6 @@
 
   let feed = $state(FEED_POSITION_PLUS);
   let compareMode = $state(false);
-  let compareRows: CompareRow[] = $state([]);
-  let compareUnmatched = $state({ raw: 0, plus: 0 });
   let compareTracksGeoJSON: FeatureCollection = $state({
     type: "FeatureCollection",
     features: [],
@@ -478,66 +468,6 @@
     return record.latitude >= 0.1;
   }
 
-  /**
-   * Pairs position rows (type_of_msg == null) of both feeds by exact `time`
-   * timestamp. Duplicate timestamps are paired in order of appearance;
-   * rows without a counterpart in the other feed are kept as unmatched.
-   */
-  function buildComparison(
-    rawRecords: RawDataRecord[],
-    plusRecords: RawDataRecord[],
-  ) {
-    const rawByTime = new Map<string, RawDataRecord[]>();
-    const plusByTime = new Map<string, RawDataRecord[]>();
-    for (const record of positionRows(rawRecords)) {
-      const list = rawByTime.get(record.time) ?? [];
-      list.push(record);
-      rawByTime.set(record.time, list);
-    }
-    for (const record of positionRows(plusRecords)) {
-      const list = plusByTime.get(record.time) ?? [];
-      list.push(record);
-      plusByTime.set(record.time, list);
-    }
-
-    const times = [...new Set([...rawByTime.keys(), ...plusByTime.keys()])].sort();
-    const comparison: CompareRow[] = [];
-    let unmatchedRaw = 0;
-    let unmatchedPlus = 0;
-    for (const time of times) {
-      const rawList = rawByTime.get(time) ?? [];
-      const plusList = plusByTime.get(time) ?? [];
-      const paired = Math.min(rawList.length, plusList.length);
-      for (let index = 0; index < paired; index++) {
-        const raw = rawList[index];
-        const plus = plusList[index];
-        comparison.push({
-          time,
-          raw,
-          plus,
-          distance:
-            hasValidCoordinates(raw) && hasValidCoordinates(plus)
-              ? haversineDistanceMeters(
-                  raw.latitude,
-                  raw.longitude,
-                  plus.latitude,
-                  plus.longitude,
-                )
-              : null,
-        });
-      }
-      for (let index = paired; index < rawList.length; index++) {
-        comparison.push({ time, raw: rawList[index], plus: null, distance: null });
-        unmatchedRaw++;
-      }
-      for (let index = paired; index < plusList.length; index++) {
-        comparison.push({ time, raw: null, plus: plusList[index], distance: null });
-        unmatchedPlus++;
-      }
-    }
-    return { comparison, unmatchedRaw, unmatchedPlus };
-  }
-
   function trackFeature(records: RawDataRecord[], color: string) {
     const coordinates = positionRows(records)
       .filter(hasValidCoordinates)
@@ -581,12 +511,6 @@
         feed === FEED_POSITION ? rawResult : plusResult,
         feed === FEED_POSITION ? plusResult : rawResult,
       );
-      const { comparison, unmatchedRaw, unmatchedPlus } = buildComparison(
-        rawResult,
-        plusResult,
-      );
-      compareRows = comparison;
-      compareUnmatched = { raw: unmatchedRaw, plus: unmatchedPlus };
       const features = [];
       const rawTrack = trackFeature(rawResult, COMPARE_RAW_COLOR);
       if (rawTrack != null) {
@@ -777,8 +701,6 @@
         currentFeed,
       );
     } else {
-      compareRows = [];
-      compareUnmatched = { raw: 0, plus: 0 };
       compareTracksGeoJSON = {
         type: "FeatureCollection",
         features: [],
@@ -1291,79 +1213,6 @@
           {/each}
         </tbody>
       </table>
-      {#if compareMode}
-        <div class="m-4">
-          <h2 class="text-lg font-bold">Feed-vergelijking</h2>
-          <p class="pb-2 text-sm text-gray-600">
-            Positierijen (type_of_msg null) gepaard op exacte timestamp:
-            {compareRows.filter((row) => row.raw != null && row.plus != null)
-              .length} paren, {compareUnmatched.raw} alleen in Position,
-            {compareUnmatched.plus} alleen in Position-plus.
-          </p>
-          <table class="table-auto">
-            <thead class="thead-light">
-              <tr class="sticky top-0 z-10 bg-gray-100 text-left">
-                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
-                  >time</th
-                >
-                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
-                  >raw lat</th
-                >
-                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
-                  >raw lon</th
-                >
-                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
-                  >plus lat</th
-                >
-                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
-                  >plus lon</th
-                >
-                <th class="border-b border-neutral-200 py-2 pr-8 font-medium"
-                  >afstand [m]</th
-                >
-              </tr>
-            </thead>
-            <tbody>
-              {#each compareRows as row}
-                <tr
-                  class={row.raw == null || row.plus == null
-                    ? "bg-gray-100 text-gray-500"
-                    : ""}
-                >
-                  <td class="pr-8 text-sm"
-                    >{extract_timestamp_millis(row.time)}</td
-                  >
-                  <td class="pr-8 text-sm"
-                    >{row.raw != null
-                      ? row.raw.latitude.toFixed(6)
-                      : "—"}</td
-                  >
-                  <td class="pr-8 text-sm"
-                    >{row.raw != null
-                      ? row.raw.longitude.toFixed(6)
-                      : "—"}</td
-                  >
-                  <td class="pr-8 text-sm"
-                    >{row.plus != null
-                      ? row.plus.latitude.toFixed(6)
-                      : "—"}</td
-                  >
-                  <td class="pr-8 text-sm"
-                    >{row.plus != null
-                      ? row.plus.longitude.toFixed(6)
-                      : "—"}</td
-                  >
-                  <td class="pr-8 text-sm"
-                    >{row.distance != null
-                      ? row.distance.toFixed(1)
-                      : "n/a"}</td
-                  >
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
       {#if showMap}
         <div class="fixed bottom-0 end-0 z-40 me-2 h-[50vh] w-1/2">
           <CloseButton
