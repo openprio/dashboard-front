@@ -31,6 +31,9 @@
   import { DATA_OWNER_CODES, DEFAULT_DATA_OWNER_CODE } from "../constants.js";
   import {
     CircleLayer,
+    Control,
+    ControlButton,
+    ControlGroup,
     LineLayer,
     MapLibre,
     GeoJSON,
@@ -74,6 +77,10 @@
     intersection_name: string;
     request_id: number;
     sequence_number: number;
+    // Filled with the other feed's position for the exact same timestamp
+    // (see annotateOtherFeedPositions); unset when there is no match.
+    other_feed_latitude?: number;
+    other_feed_longitude?: number;
   };
 
   type CompareRow = {
@@ -100,6 +107,11 @@
       header: () => renderSnippet(defaultHeaderTitle, "location timestamp"),
       cell: (cell) =>
         renderSnippet(defaultCell, extract_timestamp_millis(cell.getValue())),
+    }),
+    colHelp.display({
+      id: "copy-coordinates",
+      header: () => renderSnippet(defaultHeaderTitle, "lat,lon"),
+      cell: (cell) => renderSnippet(copyCoordinatesCell, cell.row.original),
     }),
     colHelp.accessor("latency", {
       header: () => renderSnippet(defaultHeaderTitle, "latency [ms]"),
@@ -159,6 +171,45 @@
       cell: (cell) => renderSnippet(defaultCell, cell.getValue()),
     }),
   ];
+
+  let copiedRow = $state<RawDataRecord | null>(null);
+
+  /**
+   * Copies the row's coordinates of both feeds to the clipboard, labeled
+   * with the feed name, e.g. "52.123456, 5.123456 (position-plus) /
+   * 52.123400, 5.123400 (position)". Pairs that are unavailable (no match
+   * in the other feed, or no GPS) are left out.
+   */
+  async function copyRowCoordinates(row: RawDataRecord) {
+    const ownFeed = feed === FEED_POSITION_PLUS ? "position-plus" : "position";
+    const otherFeed =
+      feed === FEED_POSITION_PLUS ? "position" : "position-plus";
+    const parts: string[] = [];
+    if (row.latitude != null && row.longitude != null) {
+      parts.push(
+        `${row.latitude.toFixed(6)}, ${row.longitude.toFixed(6)} (${ownFeed})`,
+      );
+    }
+    if (row.other_feed_latitude != null && row.other_feed_longitude != null) {
+      parts.push(
+        `${row.other_feed_latitude.toFixed(6)}, ${row.other_feed_longitude.toFixed(6)} (${otherFeed})`,
+      );
+    }
+    if (parts.length === 0) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(parts.join(" / "));
+      copiedRow = row;
+      setTimeout(() => {
+        if (copiedRow === row) {
+          copiedRow = null;
+        }
+      }, 1500);
+    } catch (error) {
+      console.error("Failed to copy coordinates:", error);
+    }
+  }
 
   type BoundingBox = [[number, number], [number, number]];
 
@@ -246,6 +297,10 @@
   let map: maplibregl.Map = $state(null);
   let bbox: BoundingBox = $state(null);
   let activeRow: number = $state(-1);
+  let selectedOtherFeedGeoJSON: FeatureCollection = $state({
+    type: "FeatureCollection",
+    features: [],
+  });
 
   function getFeedbackColor(msg: RawDataRecord) {
     if (msg.type_of_msg == "srm") {
@@ -306,7 +361,7 @@
     return await response.json();
   }
 
-  function applyResult(result) {
+  function applyResult(result, otherResult = null) {
     rows = result.map((row: RawDataRecord) => {
       row.combined_request_status = {
         type_of_msg: row.type_of_msg,
@@ -315,6 +370,9 @@
       };
       return row;
     });
+    if (otherResult != null) {
+      annotateOtherFeedPositions(rows, otherResult);
+    }
     let features = result.map((rawDataRecord: RawDataRecord) => {
       let historyPoint: Feature<Point> = {
         type: "Feature",
@@ -341,18 +399,20 @@
 
     map.fitBounds(bounds);
     bbox = bounds;
+    selectedOtherFeedGeoJSON = { type: "FeatureCollection", features: [] };
   }
 
   async function loadData(dataownerCode, vehicleNumber, startTime, endTime, feed) {
     try {
-      const result = await fetchRawData(
-        dataownerCode,
-        vehicleNumber,
-        startTime,
-        endTime,
-        feed,
-      );
-      applyResult(result);
+      // Fetch both feeds so each position row can show the other feed's
+      // location for the same timestamp next to its own.
+      const otherFeed =
+        feed === FEED_POSITION ? FEED_POSITION_PLUS : FEED_POSITION;
+      const [result, otherResult] = await Promise.all([
+        fetchRawData(dataownerCode, vehicleNumber, startTime, endTime, feed),
+        fetchRawData(dataownerCode, vehicleNumber, startTime, endTime, otherFeed),
+      ]);
+      applyResult(result, otherResult);
     } catch (error) {
       console.error("Failed to fetch data:", error);
     }
@@ -360,6 +420,57 @@
 
   function positionRows(records: RawDataRecord[]) {
     return records.filter((record) => record.type_of_msg == null);
+  }
+
+  /**
+   * Annotates rows of the selected feed with the latitude and longitude of
+   * the matching row in the other feed's response:
+   * - Position rows (type_of_msg == null) pair with the other feed's
+   *   position rows sharing the exact same `time` timestamp.
+   * - SRM/SSM rows are feedback messages from prg_feedback, present
+   *   identically in both feeds' responses; their coordinates come from a
+   *   join with the feed's location table on last_openprio_position, so they
+   *   pair with the same feedback row (same `time`) in the other feed's
+   *   response, which carries the other feed's coordinates.
+   * Duplicate timestamps are paired in order of appearance; rows without a
+   * counterpart keep their other_feed_* fields unset (no marker is projected
+   * for them on the map).
+   */
+  function annotateOtherFeedPositions(
+    rows: RawDataRecord[],
+    otherRecords: RawDataRecord[],
+  ) {
+    const groupByTime = (records: RawDataRecord[]) => {
+      const byTime = new Map<string, RawDataRecord[]>();
+      for (const record of records) {
+        const list = byTime.get(record.time) ?? [];
+        list.push(record);
+        byTime.set(record.time, list);
+      }
+      return byTime;
+    };
+    const otherPositionsByTime = groupByTime(positionRows(otherRecords));
+    const otherFeedbackByTime = groupByTime(
+      otherRecords.filter((record) => record.type_of_msg != null),
+    );
+    const pairedPositions = new Map<string, number>();
+    const pairedFeedback = new Map<string, number>();
+    for (const row of rows) {
+      const isPosition = row.type_of_msg == null;
+      const list = isPosition
+        ? otherPositionsByTime.get(row.time)
+        : otherFeedbackByTime.get(row.time);
+      if (list == null) {
+        continue;
+      }
+      const paired = isPosition ? pairedPositions : pairedFeedback;
+      const index = paired.get(row.time) ?? 0;
+      if (index < list.length) {
+        row.other_feed_latitude = list[index].latitude;
+        row.other_feed_longitude = list[index].longitude;
+        paired.set(row.time, index + 1);
+      }
+    }
   }
 
   function hasValidCoordinates(record: RawDataRecord) {
@@ -466,7 +577,10 @@
           FEED_POSITION_PLUS,
         ),
       ]);
-      applyResult(feed === FEED_POSITION ? rawResult : plusResult);
+      applyResult(
+        feed === FEED_POSITION ? rawResult : plusResult,
+        feed === FEED_POSITION ? plusResult : rawResult,
+      );
       const { comparison, unmatchedRaw, unmatchedPlus } = buildComparison(
         rawResult,
         plusResult,
@@ -576,6 +690,58 @@
       type: "FeatureCollection",
       features: features,
     };
+    projectOtherFeedPosition(index);
+  }
+
+  /**
+   * Projects the other feed's position for the selected row on the map: a
+   * marker at the other feed's location (raw when viewing position-plus,
+   * position-plus when viewing position) plus a dashed line from the row's
+   * own position, and frames both in the map view so the correction is
+   * visible. Shows nothing when the other feed has no position for this
+   * row's timestamp.
+   */
+  function projectOtherFeedPosition(index) {
+    const row = rows[index];
+    if (
+      row == null ||
+      row.other_feed_latitude == null ||
+      row.other_feed_longitude == null ||
+      row.other_feed_latitude < 0.1
+    ) {
+      selectedOtherFeedGeoJSON = { type: "FeatureCollection", features: [] };
+      return;
+    }
+    const otherColor =
+      feed === FEED_POSITION_PLUS ? COMPARE_RAW_COLOR : COMPARE_PLUS_COLOR;
+    const other = [row.other_feed_longitude, row.other_feed_latitude];
+    const ownValid = row.latitude >= 0.1;
+    const own = [row.longitude, row.latitude];
+    const features: any[] = [
+      {
+        type: "Feature",
+        geometry: { type: "Point", coordinates: other },
+        properties: { color: otherColor },
+      },
+    ];
+    if (ownValid) {
+      features.push({
+        type: "Feature",
+        geometry: { type: "LineString", coordinates: [own, other] },
+        properties: { color: otherColor },
+      });
+    }
+    selectedOtherFeedGeoJSON = { type: "FeatureCollection", features };
+
+    if (map != null && ownValid) {
+      map.fitBounds(
+        [
+          [Math.min(own[0], other[0]), Math.max(own[1], other[1])],
+          [Math.max(own[0], other[0]), Math.min(own[1], other[1])],
+        ],
+        { padding: 80, maxZoom: 18, duration: 500 },
+      );
+    }
   }
 
   $effect(() => {
@@ -716,6 +882,52 @@
   <td class="pr-8 text-sm">{content}</td>
 {/snippet}
 
+{#snippet copyCoordinatesCell(row: RawDataRecord)}
+  <td class="pr-8 text-sm">
+    <button
+      type="button"
+      title="Kopieer lat,lon van beide feeds"
+      aria-label="Kopieer lat,lon van beide feeds"
+      class="grid h-7 w-7 place-items-center rounded border bg-white transition-colors hover:bg-gray-100 {copiedRow ===
+      row
+        ? 'border-green-500 text-green-600'
+        : 'border-gray-300 text-gray-600'}"
+      onclick={() => copyRowCoordinates(row)}
+    >
+      {#if copiedRow === row}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
+      {:else}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="9" y="9" width="13" height="13" rx="2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </svg>
+      {/if}
+    </button>
+  </td>
+{/snippet}
+
 {#snippet requestStatusCell(content: RequestStatusUpdate)}
   <td class="py-2 pr-8 text-sm">
     <div class="flex flex-row items-center">
@@ -816,13 +1028,6 @@
           >
         </Dropdown>
       </ButtonGroup>
-
-      <Button
-        color={compareMode ? "blue" : "light"}
-        onclick={() => (compareMode = !compareMode)}
-      >
-        {compareMode ? "Stop vergelijken" : "Compare feeds"}
-      </Button>
 
       <div class="w-80">
         <Datepicker placeholder="Selecteer datum" bind:value={selectedDate} />
@@ -1193,6 +1398,40 @@
             standardControls
             style={"https://api.maptiler.com/maps/52e8038c-e9df-4d0e-a6cc-1269d04c9c19/style.json?key=wMttElGnvszMrzou5eQJ"}
           >
+            <Control position="top-left">
+              <ControlGroup>
+                <ControlButton
+                  title={compareMode
+                    ? "Stop vergelijken"
+                    : "Vergelijk position en position-plus"}
+                  on:click={() => (compareMode = !compareMode)}
+                >
+                  <div class="relative">
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      width="18"
+                      height="18"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="#333"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M7 4 3 8l4 4" />
+                      <path d="M3 8h14" />
+                      <path d="m17 20 4-4-4-4" />
+                      <path d="M21 16H7" />
+                    </svg>
+                    <span
+                      class="absolute -right-1 -top-1 h-2 w-2 rounded-full {compareMode
+                        ? 'bg-blue-600'
+                        : 'bg-gray-400'}"
+                    ></span>
+                  </div>
+                </ControlButton>
+              </ControlGroup>
+            </Control>
             <RasterTileSource
               tiles={[
                 "https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/EPSG:3857/{z}/{x}/{y}.png",
@@ -1238,6 +1477,27 @@
                     4,
                     2,
                   ],
+                }}
+              />
+            </GeoJSON>
+
+            <GeoJSON id="selected-other-feed" data={selectedOtherFeedGeoJSON}>
+              <LineLayer
+                layout={{ "line-cap": "round" }}
+                paint={{
+                  "line-color": ["get", "color"],
+                  "line-width": 2,
+                  "line-opacity": 0.9,
+                  "line-dasharray": [2, 2],
+                }}
+              />
+              <CircleLayer
+                applyToClusters={false}
+                paint={{
+                  "circle-color": ["get", "color"],
+                  "circle-radius": 6,
+                  "circle-stroke-color": "#ffffff",
+                  "circle-stroke-width": 2,
                 }}
               />
             </GeoJSON>
