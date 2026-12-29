@@ -40,6 +40,10 @@
     target_departure_time_first_stop: string;
     target_arrival_final_stop: string;
     init_time: string;
+    is_cancelled: boolean;
+    cancellation_type: string | null;
+    count_intersections: number;
+    count_active_intersections: number;
     init_time_raw_data_link: RawDataLink;
     count_intersections: number;
     count_srm_sent: number;
@@ -63,6 +67,10 @@
     colHelp.accessor("dated_journey_id", {
       header: () => renderSnippet(defaultHeaderTitle, "dated_journey_id"),
       cell: (cell) => renderSnippet(journeyLink, cell.getValue()),
+    }),
+    colHelp.accessor("cancellation_type", {
+      header: () => renderSnippet(defaultHeaderTitle, "Status"),
+      cell: (cell) => renderSnippet(cancellationBadge, cell.row.original),
     }),
     colHelp.accessor("vehicle_number", {
       header: () => renderSnippet(defaultHeaderTitle, "Grootwagennummer"),
@@ -365,6 +373,24 @@
   </td>
 {/snippet}
 
+{#snippet cancellationBadge(row: JourneyOverview)}
+  <td class="pr-8 text-sm">
+    {#if row.cancellation_type === "SHORTEN"}
+      <span class="rounded-full bg-yellow-200 px-2 py-0.5 text-xs font-medium text-yellow-900">
+        ⚠️ Ingekort
+      </span>
+    {:else if row.cancellation_type === "CANCEL"}
+      <span class="rounded-full bg-red-200 px-2 py-0.5 text-xs font-medium text-red-900">
+        ❌ Geannuleerd
+      </span>
+    {:else if row.cancellation_type === "NOTMONITORED"}
+      <span class="rounded-full bg-orange-200 px-2 py-0.5 text-xs font-medium text-orange-900">
+        ⚠️ Niet gemonitord
+      </span>
+    {/if}
+  </td>
+{/snippet}
+
 <div class="flex h-screen flex-col">
   <header class="pb-8">
     <Navigation></Navigation>
@@ -460,7 +486,15 @@
         </thead>
         <tbody>
           {#each table.getRowModel().rows as row}
-            <tr>
+            <tr
+              class={row.original.cancellation_type === "SHORTEN"
+                ? "bg-yellow-100"
+                : row.original.cancellation_type === "CANCEL"
+                  ? "bg-red-100"
+                  : row.original.cancellation_type === "NOTMONITORED"
+                    ? "bg-orange-100"
+                    : ""}
+            >
               {#each row.getVisibleCells() as cell}
                 <FlexRender
                   content={cell.column.columnDef.cell}

@@ -31,6 +31,9 @@
     point_on_route: PointOnRoute;
     route_distance_traveled: number;
     closest_distance_to_intersection: number;
+    is_cancelled: boolean;
+    cancelled_at: string | null;
+    shortened_at_stop_code: string | null;
     first_openprio_message: string;
     first_openprio_message_raw_data_link: RawDataLink;
     last_openprio_message: string;
@@ -207,6 +210,14 @@
     <Navigation></Navigation>
   </header>
   <main class="flex-1 overflow-y-auto pt-4">
+    {#if rows.some((r) => r.is_cancelled)}
+      <div class="mx-4 mb-2 rounded-lg bg-yellow-200 px-4 py-2 text-sm font-medium text-yellow-900">
+        ⚠️ Dit traject is ingekort (KV17 SHORTEN). Gele rijen zijn kruisingen die niet meer worden bereden.
+        {#each [...new Set(rows.filter((r) => r.shortened_at_stop_code).map((r) => r.shortened_at_stop_code))] as stopCode}
+          <span class="ml-2 rounded bg-yellow-300 px-2 py-0.5 text-xs">vanaf halte {stopCode}</span>
+        {/each}
+      </div>
+    {/if}
     <div>
       <table class="m-4 table-auto">
         <thead class="thead-light">
@@ -223,7 +234,7 @@
         </thead>
         <tbody>
           {#each table.getRowModel().rows as row}
-            <tr>
+            <tr class={row.original.is_cancelled ? "bg-yellow-200" : ""}>
               {#each row.getVisibleCells() as cell}
                 <FlexRender
                   content={cell.column.columnDef.cell}
