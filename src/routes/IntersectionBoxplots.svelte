@@ -395,6 +395,7 @@
               <th class="py-2 pr-4 text-right">Mediaan</th>
               <th class="py-2 pr-4 text-right">IQR</th>
               <th class="py-2 pr-4 text-right">p90</th>
+              <th class="py-2 pr-4 text-right">Ongeldig</th>
               <th class="py-2 text-right">Uitbijters</th>
             </tr>
           </thead>
@@ -429,6 +430,9 @@
                 <td class="py-3 pr-4 text-right"
                   >{number(period.overall?.p90)} s</td
                 >
+                <td class="py-3 pr-4 text-right"
+                  >{integer(period.below_min_duration)}</td
+                >
                 <td class="py-3 text-right"
                   >{integer(period.overall?.outlier_count)}</td
                 >
@@ -438,24 +442,43 @@
         </table>
       </div>
 
-      <p class="mt-3 text-xs text-gray-500">
-        Filter: {response.max_duration > 0
-          ? `maximaal ${response.max_duration} s`
-          : "uit"}
+      <div class="mt-3 text-xs text-gray-500">
+        <p>
+          Filter: waarden onder {number(response.min_duration, 0)} s (inclusief
+          0) zijn ongeldig{response.max_duration > 0
+            ? `, waarden boven ${number(response.max_duration, 0)} s worden uitgesloten`
+            : ""}.
+        </p>
         {#each response.periods as period}
-          · Periode {period.id}: {integer(period.over_max)} uitgesloten
+          <p class="mt-1">
+            <strong>Periode {period.id}:</strong>
+            {integer(period.below_min_duration)} ongeldig (&lt; {number(
+              response.min_duration,
+              0,
+            )} s) · {integer(period.over_max)} boven maximum · {integer(
+              period.negative_duration,
+            )} negatief · {integer(period.missing_duration)} zonder duurmeting
+            · deur-open-tijd afgetrokken bij {integer(period.dwell_deducted)}
+            passages
+          </p>
         {/each}
-      </p>
+      </div>
 
       <p class="mt-2 max-w-4xl text-xs leading-5 text-gray-500">
         Doorlooptijd is de tijd tussen de eerste en laatste OpenPrio-positie
-        binnen 150 meter van de kruising. Het is een benadering van de
-        passerijd, geen exacte stoplijntijd of vertraging ten opzichte van de
-        dienstregeling. Ontbrekende posities betekenen niet dat een voertuig
+        binnen 150 meter van de kruising, verminderd met de tijd dat de deuren
+        open waren (stilstand bij een halte binnen die ring). Het is een
+        benadering van de rijtijd door de kruising, geen exacte stoplijntijd of
+        vertraging ten opzichte van de dienstregeling. Waarden onder {number(
+          response.min_duration,
+          0,
+        )} s (inclusief 0) en negatieve waarden zijn ongeldig: ze tellen niet
+        mee in de boxplot, maar worden wel gerapporteerd zodat opvallende data
+        zichtbaar blijft. Ontbrekende posities betekenen niet dat een voertuig
         geen vertraging had. Zonder positietijd bepaalt de eerste
         prioriteitgebeurtenis of het geplande vertrek de periode. Bij dekking
         staat gemeten / geselecteerd; n is het aantal waarden in de boxplot na
-        het outlierfilter.
+        de filters.
       </p>
     {:else if loading}
       <p class="mt-8 text-gray-600">Gegevens laden…</p>
