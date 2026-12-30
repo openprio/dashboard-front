@@ -5,6 +5,7 @@
   import Intersections from "./routes/Intersections.svelte";
   import IntersectionPerLine from "./routes/Intersectionperline.svelte";
   import IntersectionPerJourney from "./routes/Intersectionperjourney.svelte";
+  import IntersectionBoxplots from "./routes/IntersectionBoxplots.svelte";
   import Journeys from "./routes/Journeys.svelte";
   import JourneyDetails from "./routes/JourneyDetails.svelte";
   import Vehicles from "./routes/Vehicles.svelte";
@@ -20,6 +21,16 @@
 
 <Router {url}>
   <div>
+    <Route
+      path="/analysis/intersections/:road_regulator_id/:intersection_id/compare"
+      let:params
+    >
+      <IntersectionBoxplots
+        road_regulator_id={params.road_regulator_id}
+        intersection_id={params.intersection_id}
+      />
+    </Route>
+
     <Route
       path="/intersections/:operation_day/:road_regulator_id/:intersection_id"
       let:params

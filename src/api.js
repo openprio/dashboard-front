@@ -1,6 +1,6 @@
 import { getIdToken } from "./auth.js";
 
-const API_BASE_URL = "https://dashboard-api.openprio.nl/";
+const API_BASE_URL = `${(import.meta.env.VITE_API_BASE_URL || "https://dashboard-api.openprio.nl").replace(/\/$/, "")}/`;
 
 async function fetchWithAuth(path, options = {}) {
   const token = await getIdToken();
@@ -75,6 +75,23 @@ export async function getReportPreferences() {
   if (!response.ok) {
     const body = await response.text();
     throw new Error(body || "Failed to get report preferences");
+  }
+  return await response.json();
+}
+
+export async function getIntersectionPassageBoxplots(params) {
+  const query = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== "") {
+      query.set(key, String(value));
+    }
+  });
+  const response = await fetchWithAuth(
+    `/intersection_passage_boxplots?${query.toString()}`,
+  );
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(body || "Failed to load intersection boxplots");
   }
   return await response.json();
 }

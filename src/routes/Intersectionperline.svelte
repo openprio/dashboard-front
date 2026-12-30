@@ -289,9 +289,17 @@
     <Navigation></Navigation>
   </header>
   <main class="flex-1 overflow-y-auto pt-4">
-    <div class="flex flex-row">
+    <div class="flex flex-row flex-wrap items-center">
       <div class="mx-4 my-2 flex-col">
         <OperatingHoursToggle></OperatingHoursToggle>
+      </div>
+      <div class="mx-4 my-2">
+        <Link
+          to={`/analysis/intersections/${road_regulator_id}/${intersection_id}/compare`}
+          class="inline-block rounded border border-red-700 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50"
+        >
+          Rijtijden vergelijken
+        </Link>
       </div>
     </div>
     <div>
